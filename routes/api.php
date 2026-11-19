@@ -7,7 +7,8 @@ use App\Http\Controllers\Api\CurrencyController;
 use App\Http\Controllers\Api\LocationController;
 use App\Http\Controllers\Api\OrderController;
 use App\Http\Controllers\Api\PageController;
-use App\Http\Controllers\Api\PaymentController;
+use App\Http\Controllers\Api\PaymentInitiationController;
+use App\Http\Controllers\Api\PaymobWebhookController;
 use App\Http\Controllers\Api\ProductController;
 use App\Http\Controllers\Api\ProfileController;
 use App\Http\Controllers\Api\ReturnController;
@@ -73,9 +74,10 @@ Route::middleware(['auth:sanctum', EnsureActiveUser::class])->group(function () 
     Route::post('/checkout/preview', [OrderController::class, 'preview'])->name('checkout.preview')->middleware('throttle:60,1');
 
     Route::get('/orders', [OrderController::class, 'index']);
-    Route::post('/orders', [OrderController::class, 'store'])->middleware('throttle:10,1');
-    Route::post('/orders/{orderNumber}/payment', [OrderController::class, 'updatePayment']);
-
+    Route::middleware('auth:sanctum')->group(function () {
+        Route::post('/orders', [OrderController::class, 'store'])
+            ->middleware('throttle:10,1');
+    });
     Route::prefix('/orders/{orderNumber}')->where(['orderNumber' => '[A-Za-z0-9\-]+'])->group(function () {
         Route::get('/', [OrderController::class, 'show']);
         Route::post('/cancel', [OrderController::class, 'cancel']);
@@ -84,10 +86,15 @@ Route::middleware(['auth:sanctum', EnsureActiveUser::class])->group(function () 
     });
     Route::middleware('auth:sanctum')->group(function () {
         Route::post(
-            '/orders/{orderNumber}/verify-payment',
-            [PaymentController::class, 'verify']
+            '/orders/{orderNumber}/payment',
+            [PaymentInitiationController::class, 'create']
         );
     });
+
+    Route::post(
+        '/payments/paymob/webhook',
+        [PaymobWebhookController::class, 'handle']
+    )->name('payments.paymob.webhook');
     Route::get('/returns', [ReturnController::class, 'index']);
     Route::get('/returns/{returnNumber}', [ReturnController::class, 'show'])->where('returnNumber', '[A-Za-z0-9\-]+');
 

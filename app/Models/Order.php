@@ -199,6 +199,11 @@ class Order extends Model
         'tracking_number',
         'shipped_at',
         'delivered_at',
+
+        'currency_id',
+        'currency_code',
+        'currency_decimal_places',
+        'exchange_rate_to_egp',
     ];
 
     protected $casts = [
@@ -211,6 +216,8 @@ class Order extends Model
         'paid_at' => 'datetime',
         'shipped_at' => 'datetime',
         'delivered_at' => 'datetime',
+        'exchange_rate_to_egp' => 'decimal:8',
+        'currency_decimal_places' => 'integer',
     ];
 
     /* ---------------- Relationships ---------------- */
@@ -258,6 +265,10 @@ class Order extends Model
     public function paymentAttempts(): HasMany
     {
         return $this->hasMany(PaymentAttempt::class);
+    }
+    public function currency()
+    {
+        return $this->belongsTo(Currency::class);
     }
     /* ---------------- Helpers ---------------- */
 

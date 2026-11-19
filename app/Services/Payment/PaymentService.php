@@ -3,241 +3,327 @@
 namespace App\Services\Payment;
 
 use App\Models\Order;
-use App\Models\User;
 use App\Models\PaymentAttempt;
+use App\Models\User;
+use App\Services\Payment\PaymentAmountConverter;
+use App\Services\Payment\PaymentGatewayResolver;
+use Illuminate\Support\Facades\Crypt;
 use Illuminate\Support\Facades\DB;
-use Illuminate\Support\Facades\Hash;
+use Illuminate\Support\Str;
 use Illuminate\Validation\ValidationException;
 use RuntimeException;
 
 class PaymentService
 {
     public function __construct(
-        protected PaymentGatewayResolver $gatewayResolver
-    ) {}
+        private PaymentGatewayResolver $gatewayResolver,
+        private PaymentAmountConverter $amountConverter
+    ) {
+    }
 
-    public function verifyPayment(
+    public function createPayment(
         User $user,
         string $orderNumber,
-        array $data
-    ): Order {
+        string $idempotencyKey
+    ): array {
+        if (! Str::isUuid($idempotencyKey)) {
+            throw ValidationException::withMessages([
+                'idempotency_key' => 'A valid idempotency key is required.',
+            ]);
+        }
+
         $order = Order::where('user_id', $user->id)
             ->where('order_number', $orderNumber)
             ->firstOrFail();
 
         if ($order->payment_method !== Order::PAYMENT_ONLINE) {
             throw ValidationException::withMessages([
-                'payment_method' => 'This order does not support online payment.',
+                'payment' => 'This order does not use online payment.',
             ]);
         }
 
         if ($order->status === Order::STATUS_CANCELLED) {
             throw ValidationException::withMessages([
-                'order' => 'Cancelled orders cannot receive payments.',
+                'payment' => 'Cannot pay for a cancelled order.',
             ]);
         }
 
-        $gateway = strtolower($data['gateway']);
-
-        if ($gateway !== strtolower($order->payment_gateway)) {
+        if ($order->payment_status === Order::PAYMENT_PAID) {
             throw ValidationException::withMessages([
-                'gateway' => 'Payment gateway does not match this order.',
+                'payment' => 'This order has already been paid.',
             ]);
         }
 
-        $paymentId = $data['payment_id'];
-        $key = $data['idempotency_key'];
+        $gateway = strtolower((string) $order->payment_gateway);
 
-        $attempt = PaymentAttempt::firstOrCreate(
-            [
-                'idempotency_key' => $key,
-            ],
-            [
-                'order_id' => $order->id,
-                'gateway' => $gateway,
-                'payment_id' => $paymentId,
-                'amount' => $order->total,
-                'currency' => $order->currency
-                    ?? config('services.payments.currency', 'KWD'),
-                'status' => 'pending',
-            ]
-        );
-
-        // Same key must always represent the same request.
-        if (
-            $attempt->order_id != $order->id ||
-            $attempt->gateway !== $gateway ||
-            $attempt->payment_id !== $paymentId
-        ) {
+        if (! in_array($gateway, Order::PAYMENT_GATEWAYS, true)) {
             throw ValidationException::withMessages([
-                'idempotency_key' =>
-                    'This key was already used with different payment data.',
+                'gateway' => 'Unsupported payment gateway.',
             ]);
         }
 
-        // Return immediately if this attempt was already verified.
-        if ($attempt->status === 'paid') {
-            return $order->fresh();
-        }
 
-        // Do not allow a transaction to be reused by another attempt.
-        $usedPayment = PaymentAttempt::where('gateway', $gateway)
-            ->where('payment_id', $paymentId)
-            ->where('id', '!=', $attempt->id)
-            ->exists();
-
-        if ($usedPayment) {
-            throw ValidationException::withMessages([
-                'payment_id' => 'This payment transaction has already been used.',
-            ]);
-        }
-
-        // External API call is deliberately outside the DB transaction.
-        $gatewayDriver = $this->gatewayResolver->resolve($gateway);
-
-        $verified = $gatewayDriver->verify(
-            $paymentId,
-            $order
-        );
-
-        $this->validateGatewayResponse($verified, $order);
-
-        return DB::transaction(function () use (
+        $attemptResult = DB::transaction(function () use (
             $order,
-            $attempt,
-            $verified,
-            $paymentId
+            $gateway,
+            $idempotencyKey
         ) {
-            $lockedOrder = Order::lockForUpdate()
-                ->findOrFail($order->id);
+            $lockedOrder = Order::whereKey($order->id)
+                ->lockForUpdate()
+                ->firstOrFail();
 
-            $lockedAttempt = PaymentAttempt::lockForUpdate()
-                ->findOrFail($attempt->id);
+            $existingKeyAttempt = PaymentAttempt::where(
+                'idempotency_key',
+                $idempotencyKey
+            )->first();
 
-            if ($lockedAttempt->status === 'paid') {
-                return $lockedOrder;
-            }
-
-            // A transaction must not be attached to another attempt.
-            $usedPayment = PaymentAttempt::where(
-                'gateway',
-                $lockedAttempt->gateway
-            )
-                ->where('payment_id', $paymentId)
-                ->where('id', '!=', $lockedAttempt->id)
-                ->exists();
-
-            if ($usedPayment) {
-                throw ValidationException::withMessages([
-                    'payment_id' => 'Payment transaction already exists.',
-                ]);
-            }
-
-            if ($verified['status'] !== 'paid') {
-                $lockedAttempt->update([
-                    'status' => $verified['status'],
-                    'response_data' => $verified['raw'] ?? [],
-                ]);
-
-                if ($verified['status'] === 'failed') {
-                    $lockedOrder->update([
-                        'payment_status' => Order::PAYMENT_FAILED,
+            if ($existingKeyAttempt) {
+                if (
+                    $existingKeyAttempt->order_id !== $lockedOrder->id
+                    || $existingKeyAttempt->gateway !== $gateway
+                ) {
+                    throw ValidationException::withMessages([
+                        'idempotency_key' => 'This key has already been used.',
                     ]);
                 }
 
-                return $lockedOrder->fresh();
+                return [
+                    'attempt' => $existingKeyAttempt,
+                    'initialize' => false,
+                ];
             }
 
-            if (
-                $lockedOrder->payment_status === Order::PAYMENT_PAID
-            ) {
-                throw ValidationException::withMessages([
-                    'payment_status' => 'Order is already paid by another transaction.',
-                ]);
+            $activeAttempt = PaymentAttempt::where('order_id', $lockedOrder->id)
+                ->where('gateway', $gateway)
+                ->where('status', PaymentAttempt::STATUS_PENDING)
+                ->latest('id')
+                ->first();
+
+            if ($activeAttempt) {
+                return [
+                    'attempt' => $activeAttempt,
+                    'initialize' => false,
+                ];
             }
 
-            // Existing model allows failed -> pending, then pending -> paid.
-            if (
-                $lockedOrder->payment_status === Order::PAYMENT_FAILED
-            ) {
+            if ($lockedOrder->payment_status === Order::PAYMENT_FAILED) {
                 $lockedOrder->update([
                     'payment_status' => Order::PAYMENT_PENDING,
                 ]);
             }
 
-            $lockedAttempt->update([
-                'status' => 'paid',
-                'response_data' => $verified['raw'] ?? [],
+            $attempt = PaymentAttempt::create([
+                'order_id' => $lockedOrder->id,
+                'gateway' => $gateway,
+                'idempotency_key' => $idempotencyKey,
+                'amount' => $lockedOrder->total,
+                'currency' => $lockedOrder->currency_code
+                    ?: config('services.payments.currency', 'EGP'),
+                'status' => PaymentAttempt::STATUS_PENDING,
+            ]);
+
+            return [
+                'attempt' => $attempt,
+                'initialize' => true,
+            ];
+        });
+
+        $attempt = $attemptResult['attempt'];
+
+        $storedCheckout = data_get(
+            $attempt->response_data,
+            'checkout_url_encrypted'
+        );
+
+        if ($storedCheckout) {
+            return $this->paymentResponse(
+                $attempt,
+                Crypt::decryptString($storedCheckout)
+            );
+        }
+
+        if (! $attemptResult['initialize']) {
+            throw new RuntimeException(
+                'Payment initialization is already in progress or incomplete.'
+            );
+        }
+
+
+        $gatewayDriver = $this->gatewayResolver->resolve($gateway);
+
+        try {
+            $result = $gatewayDriver->createPayment($order);
+
+            $raw = $result['raw'] ?? [];
+
+            if (
+                empty($raw['intention_id'])
+                || empty($raw['intention_order_id'])
+                || empty($result['checkout_url'])
+            ) {
+                throw new RuntimeException(
+                    'Payment gateway returned incomplete payment data.'
+                );
+            }
+
+            $attempt->update([
+                'paymob_intention_id' => (string) $raw['intention_id'],
+                'paymob_order_id' => (string) $raw['intention_order_id'],
+                'response_data' => [
+                    'checkout_url_encrypted' => Crypt::encryptString(
+                        $result['checkout_url']
+                    ),
+                    'special_reference' => $raw['special_reference'] ?? null,
+                    'currency' => $raw['currency'] ?? $attempt->currency,
+                    'amount' => $raw['amount'] ?? (string) $attempt->amount,
+                ],
+            ]);
+
+            return $this->paymentResponse(
+                $attempt->fresh(),
+                $result['checkout_url']
+            );
+        } catch (\Throwable $exception) {
+            report($exception);
+
+            throw $exception;
+        }
+    }
+
+    public function handlePaymobWebhook(
+        array $payload,
+        ?string $signature
+    ): PaymentAttempt {
+        $gatewayDriver = $this->gatewayResolver->resolve('paymob');
+
+        $verified = $gatewayDriver->verifyWebhook(
+            $payload,
+            $signature
+        );
+
+        if (empty($verified['verified'])) {
+            throw new RuntimeException('Unverified Paymob webhook.');
+        }
+
+        $paymobOrderId = $verified['invoice_id'] ?? null;
+        $transactionId = $verified['payment_id'] ?? null;
+
+        if (! $paymobOrderId || ! $transactionId) {
+            throw new RuntimeException(
+                'Paymob webhook is missing transaction identifiers.'
+            );
+        }
+
+        return DB::transaction(function () use (
+            $verified,
+            $paymobOrderId,
+            $transactionId
+        ) {
+            $attempt = PaymentAttempt::where('gateway', 'paymob')
+                ->where('paymob_order_id', $paymobOrderId)
+                ->lockForUpdate()
+                ->firstOrFail();
+
+            $order = Order::whereKey($attempt->order_id)
+                ->lockForUpdate()
+                ->firstOrFail();
+
+            $currency = strtoupper((string) $verified['currency']);
+            $attemptCurrency = strtoupper((string) $attempt->currency);
+
+            if ($currency !== $attemptCurrency) {
+                throw new RuntimeException(
+                    'Paymob transaction currency does not match the payment attempt.'
+                );
+            }
+
+            $decimalPlaces = (int) (
+                $order->currency_decimal_places ?? 2
+            );
+
+            $receivedAmount = $this->amountConverter->toMinorUnits(
+                (string) $verified['amount'],
+                $decimalPlaces
+            );
+
+            $expectedAmount = $this->amountConverter->toMinorUnits(
+                (string) $attempt->amount,
+                $decimalPlaces
+            );
+
+            if ($receivedAmount !== $expectedAmount) {
+                throw new RuntimeException(
+                    'Paymob transaction amount does not match the payment attempt.'
+                );
+            }
+
+            $usedTransaction = PaymentAttempt::where('gateway', 'paymob')
+                ->where('transaction_id', $transactionId)
+                ->where('id', '!=', $attempt->id)
+                ->exists();
+
+            if ($usedTransaction) {
+                throw new RuntimeException(
+                    'This Paymob transaction has already been used.'
+                );
+            }
+
+            if ($attempt->status === PaymentAttempt::STATUS_SUCCESS) {
+                return $attempt;
+            }
+
+            if ($verified['status'] === 'pending') {
+                return $attempt;
+            }
+            if (in_array($verified['status'], ['refunded', 'voided'], true)) {
+                return $attempt;
+            }
+            $attempt->update([
+                'transaction_id' => $transactionId,
+                'status' => $verified['status'] === 'success'
+                    ? PaymentAttempt::STATUS_SUCCESS
+                    : PaymentAttempt::STATUS_FAILED,
                 'verified_at' => now(),
+                'response_data' => array_merge(
+                    $attempt->response_data ?? [],
+                    [
+                        'webhook' => $verified['raw'],
+                    ]
+                ),
             ]);
 
-            $lockedOrder->update([
-                'payment_status' => Order::PAYMENT_PAID,
-                'payment_id' => $verified['payment_id'],
-                'invoice_id' => $verified['invoice_id'] ?: null,
-                'payment_data' => $verified['raw'] ?? [],
-                'paid_at' => $lockedOrder->paid_at ?? now(),
-            ]);
+            if ($verified['status'] === 'success') {
+                if ($order->payment_status !== Order::PAYMENT_PAID) {
+                    $order->update([
+                        'payment_status' => Order::PAYMENT_PAID,
+                        'payment_id' => $transactionId,
+                        'paid_at' => now(),
+                    ]);
+                }
+            } elseif (
+                $verified['status'] === 'failed'
+                && $order->payment_status === Order::PAYMENT_PENDING
+            ) {
+                $order->update([
+                    'payment_status' => Order::PAYMENT_FAILED,
+                ]);
+            }
 
-            return $lockedOrder->fresh();
+            return $attempt->fresh();
         });
     }
 
-    private function validateGatewayResponse(
-        array $verified,
-        Order $order
-    ): void {
-        if (! in_array(
-            $verified['status'] ?? null,
-            ['paid', 'failed', 'pending'],
-            true
-        )) {
-            throw new RuntimeException(
-                'Invalid payment status returned by gateway.'
-            );
-        }
-
-        // Never trust a payment response without its order reference.
-        if (
-            empty($verified['reference']) ||
-            (string) $verified['reference'] !== (string) $order->number
-        ) {
-            throw ValidationException::withMessages([
-                'payment_id' => 'Payment reference does not match the order.',
-            ]);
-        }
-
-        if (
-            empty($verified['amount']) ||
-            empty($verified['currency'])
-        ) {
-            throw new RuntimeException(
-                'Gateway response is missing amount or currency.'
-            );
-        }
-
-        $expectedCurrency = strtoupper(
-            $order->currency
-            ?? config('services.payments.currency', 'KWD')
-        );
-
-        if (
-            strtoupper($verified['currency']) !== $expectedCurrency
-        ) {
-            throw ValidationException::withMessages([
-                'payment_id' => 'Payment currency does not match the order.',
-            ]);
-        }
-
-        // This example assumes the order uses a 3-decimal KWD amount.
-        // Use your project's money/decimal comparison helper if available.
-        if (
-            number_format((float) $verified['amount'], 3, '.', '') !==
-            number_format((float) $order->total, 3, '.', '')
-        ) {
-            throw ValidationException::withMessages([
-                'payment_id' => 'Payment amount does not match the order.',
-            ]);
-        }
+    private function paymentResponse(
+        PaymentAttempt $attempt,
+        string $checkoutUrl
+    ): array {
+        return [
+            'attempt_id' => $attempt->id,
+            'gateway' => $attempt->gateway,
+            'status' => $attempt->status,
+            'checkout_url' => $checkoutUrl,
+            'amount' => $attempt->amount,
+            'currency' => $attempt->currency,
+        ];
     }
 }

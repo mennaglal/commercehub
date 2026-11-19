@@ -37,6 +37,8 @@ class DatabaseSeeder extends Seeder
             OrderReturnSeeder::class,
             PagesSeeder::class,
             ContactMessagesSeeder::class,
+            NotificationSeeder::class,
+            DemoVendorDashboardSeeder::class,
         ]);
 
     }

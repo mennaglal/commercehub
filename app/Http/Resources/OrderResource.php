@@ -21,6 +21,12 @@ class OrderResource extends JsonResource
             'status' => $this->status,
             'created_at' => $this->created_at,
 
+            'currency' => [
+                'id' => $this->currency_id,
+                'code' => $this->currency_code,
+                'decimal_places' => $this->currency_decimal_places,
+                'exchange_rate_to_egp' => (float) ($this->exchange_rate_to_egp ?? 1),
+            ],
             'totals' => [
                 'subtotal' => (float) $this->subtotal,
                 'discount' => (float) $this->discount_total,

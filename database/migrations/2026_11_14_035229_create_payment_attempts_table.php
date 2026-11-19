@@ -20,11 +20,13 @@ return new class extends Migration
             $table->uuid('idempotency_key')->unique();
 
             $table->string('payment_id')->nullable();
-
             $table->string('invoice_id')->nullable();
 
-            $table->decimal('amount', 15, 2);
+            $table->string('paymob_intention_id', 100)->nullable();
+            $table->string('paymob_order_id', 100)->nullable();
+            $table->string('transaction_id', 100)->nullable();
 
+            $table->decimal('amount', 15, 3);
             $table->string('currency', 3);
 
             $table->string('status', 30)->default('pending');
@@ -38,6 +40,21 @@ return new class extends Migration
             $table->unique(
                 ['gateway', 'payment_id'],
                 'payment_attempt_gateway_payment_unique'
+            );
+
+            $table->unique(
+                ['gateway', 'paymob_intention_id'],
+                'payment_attempt_gateway_intention_unique'
+            );
+
+            $table->unique(
+                ['gateway', 'paymob_order_id'],
+                'payment_attempt_gateway_order_unique'
+            );
+
+            $table->unique(
+                ['gateway', 'transaction_id'],
+                'payment_attempt_gateway_transaction_unique'
             );
 
             $table->index(

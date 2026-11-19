@@ -2,27 +2,17 @@
 
 namespace App\Services\Payment;
 
+use App\Services\Payment\Contracts\PaymentGatewayInterface;
+use App\Services\Payment\Gateways\PaymobGateway;
 use InvalidArgumentException;
 
 class PaymentGatewayResolver
 {
-    public function resolve(string $gateway)
+    public function resolve(string $gateway): PaymentGatewayInterface
     {
-        switch ($gateway) {
-            case 'myfatoorah':
-                return app(
-                    Gateways\MyFatoorahGateway::class
-                );
-
+        switch (strtolower($gateway)) {
             case 'paymob':
-                return app(
-                    Gateways\PaymobGateway::class
-                );
-
-            case 'paypal':
-                return app(
-                    Gateways\PayPalGateway::class
-                );
+                return app(PaymobGateway::class);
 
             default:
                 throw new InvalidArgumentException(

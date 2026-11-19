@@ -47,13 +47,19 @@ return [
         'token' => env('MYFATOORAH_TOKEN'),
     ],
 
+
     'paymob' => [
-        'base_url' => env(
-            'PAYMOB_BASE_URL',
-            'https://accept.paymob.com'
-        ),
-        'api_key' => env('PAYMOB_API_KEY'),
+        'base_url' => env('PAYMOB_BASE_URL', 'https://accept.paymob.com'),
+        'secret_key' => env('PAYMOB_SECRET_KEY'),
+        'public_key' => env('PAYMOB_PUBLIC_KEY'),
+        'integration_id' => env('PAYMOB_INTEGRATION_ID'),
+        'hmac_secret' => env('PAYMOB_HMAC_SECRET'),
+        'notification_url' => env('PAYMOB_NOTIFICATION_URL'),
+        'redirection_url' => env('PAYMOB_REDIRECTION_URL'),
+        'expiration' => env('PAYMOB_EXPIRATION', 3600),
+
     ],
+
 
     'paypal' => [
         'base_url' => env(

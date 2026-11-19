@@ -4,6 +4,7 @@ namespace App\Services;
 
 use App\Models\Area;
 use App\Models\Coupon;
+use App\Models\Currency;
 use App\Models\Order;
 use App\Models\OrderReturn;
 use App\Models\Product;
@@ -43,6 +44,7 @@ class OrderService
             // The returns system needs them to refund exactly what the customer paid for each item.
             $discountShares = [];
             $commissionShares = [];
+            $couponMessage = null;
 
             if (! empty($data['coupon_code'])) {
                 $applied = $this->coupons->apply($data['coupon_code'], $lines);
@@ -66,9 +68,16 @@ class OrderService
             }
 
             $isOnline = $data['payment_method'] === Order::PAYMENT_ONLINE;
+            $currency = ! empty($data['currency_id'])
+                ? Currency::where('is_active', true)->findOrFail($data['currency_id'])
+                : Currency::where('code', 'EGP')->where('is_active', true)->firstOrFail();
 
             $order = Order::create([
                 'user_id' => $data['user_id'] ?? null,
+                'currency_id' => $currency->id,
+                'currency_code' => $currency->code,
+                'currency_decimal_places' => $currency->decimal_places,
+                'exchange_rate_to_egp' => $currency->rate_to_egp ?? 1,
                 'order_number' => $this->makeOrderNumber(),
                 'status' => Order::STATUS_PENDING,
 

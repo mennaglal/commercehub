@@ -63,7 +63,11 @@ class CheckoutRequest extends FormRequest
                 'exclude_unless:payment_method,' . Order::PAYMENT_ONLINE,
                 'required', 'string', Rule::in($enabledGateways),
             ],
-
+            'currency_id' => [
+                'nullable',
+                'integer',
+                Rule::exists('currencies', 'id')->where('is_active', true),
+            ],
             // These can never come from the app.
             'shipping_total' => ['prohibited'],
             'user_id' => ['prohibited'],
