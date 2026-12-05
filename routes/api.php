@@ -56,6 +56,13 @@ Route::get('/pages', [PageController::class, 'index']);
 Route::get('/pages/{slug}', [PageController::class, 'show']);
 Route::post('/contact', [ContactController::class, 'store'])->middleware('throttle:5,1');
 
+// Paymob calls this URL from its own servers, so it has no user token.
+// It is protected by the HMAC signature in the query string (checked in PaymentService), not by auth:sanctum.
+Route::post(
+    '/payments/paymob/webhook',
+    [PaymobWebhookController::class, 'handle']
+)->name('payments.paymob.webhook');
+
 /* ===================== LOGGED IN (token) ===================== */
 
 Route::middleware(['auth:sanctum', EnsureActiveUser::class])->group(function () {
@@ -90,11 +97,6 @@ Route::middleware(['auth:sanctum', EnsureActiveUser::class])->group(function () 
             [PaymentInitiationController::class, 'create']
         );
     });
-
-    Route::post(
-        '/payments/paymob/webhook',
-        [PaymobWebhookController::class, 'handle']
-    )->name('payments.paymob.webhook');
     Route::get('/returns', [ReturnController::class, 'index']);
     Route::get('/returns/{returnNumber}', [ReturnController::class, 'show'])->where('returnNumber', '[A-Za-z0-9\-]+');
 

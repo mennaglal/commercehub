@@ -1,8 +1,8 @@
 @extends('web.nexus.page')
-@section('title', 'Product')
+@section('title', $product->name)
 @section('page', 'product')
-@php($productId = $product->id)
-@php($slug = $slug)
 @section('content')
-<div id="nx-app" data-page="product" data-product-id="{{ $productId }}" data-slug="{{ $slug }}"><div class="nx-empty"><div class="spinner-border"></div></div></div>
+<div id="nx-app" data-page="product" data-product-id="{{ $product->id }}" data-slug="{{ $slug }}">
+    <div class="nx-empty" role="status"><div class="spinner-border" aria-hidden="true"></div><p class="mt-3">{{ app()->getLocale() === 'ar' ? 'جاري تحميل المحتوى...' : 'Loading...' }}</p></div>
+</div>
 @endsection

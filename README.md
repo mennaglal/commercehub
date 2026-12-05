@@ -1,10 +1,10 @@
 # CommerceHub
 
-A multi-vendor e-commerce platform built with **Laravel**. CommerceHub brings together an online storefront, a customer account area, vendor tools, an administration dashboard, and a REST API in one application.
+A multi-vendor e-commerce platform built with **Laravel**. CommerceHub brings together an online storefront, a customer account area, vendor tools, an administration dashboard, online payments through **Paymob**, and a REST API in one application.
 
 The platform is designed around three main user groups:
 
-- **Customers** browse products and stores, manage their accounts, place orders, and request returns.
+- **Customers** browse products and stores, manage their accounts, place orders, pay online, and request returns.
 - **Vendors** manage their stores and products and follow orders related to their stores.
 - **Administrators** manage the platform, users, vendors, catalog, orders, content, settings, and access permissions.
 
@@ -36,9 +36,10 @@ CommerceHub is a multi-vendor commerce application with separate experiences for
 | Area | Responsibility |
 |---|---|
 | Public storefront | Product discovery, store browsing, informational pages, cart and checkout screens |
-| Customer account | Profile, orders, returns, and notifications |
+| Customer account | Profile, orders, online payment, returns, and notifications |
 | Vendor area | Store profile, product management, dashboard, and vendor orders |
 | Admin dashboard | Central management of the marketplace and its business data |
+| Payments | Paymob payment sessions and a verified webhook that confirms payments |
 | REST API | Data and operations consumed by the storefront and external clients |
 
 The website frontend is implemented with Laravel Blade views and JavaScript. The API is organized separately under `routes/api.php`, with dedicated controllers, request validation, middleware, and service classes.
@@ -82,7 +83,37 @@ The website frontend is implemented with Laravel Blade views and JavaScript. The
 
 Order and payment states are represented explicitly in the `Order` model, including allowed status transitions. The application also defines supported payment methods and gateway identifiers in the order domain.
 
-### 4. Multi-vendor functionality
+### 4. Online payments (Paymob)
+
+Orders placed with the online payment method are paid through Paymob's hosted checkout. The backend creates the payment session and then confirms the result from Paymob's webhook, so the order status never depends on what the browser reports.
+
+**Creating a payment session**
+
+- The customer requests a session for one of their own orders: `POST /api/orders/{orderNumber}/payment`.
+- The order must use online payment, must not be cancelled, and must not already be paid.
+- The request must include an `idempotency_key` (UUID). Repeating the same request returns the same checkout session instead of creating another one, and a key cannot be reused for a different order.
+- While a payment attempt is still pending, the customer gets that attempt back instead of a second session.
+- The backend creates a Paymob payment intention and returns a `checkout_url`; the customer is redirected there to pay.
+- Every session is stored as a `PaymentAttempt` (`pending`, `success` or `failed`) linked to the order. The checkout URL is stored encrypted.
+- The order row is locked while the attempt is created, and the call to Paymob happens after that transaction, so no database lock is held during the HTTP request.
+- Amounts are sent in minor units (for example, cents) using a dedicated converter that respects each currency's decimal places. Before calling Paymob, the gateway checks that the line items (net of discounts) plus shipping equal the order total.
+
+**Confirming the payment (webhook)**
+
+- Paymob calls `POST /api/payments/paymob/webhook`. The request is accepted only if its **HMAC-SHA512 signature** matches (constant-time comparison).
+- The notification is matched to its payment attempt, and its **amount and currency are compared** with the attempt.
+- A Paymob transaction id can be used by one attempt only.
+- Processing runs in a database transaction with row locks on the attempt and the order. A repeated notification for an already successful payment changes nothing.
+- A successful payment marks the order as paid (payment id and paid-at time). A failed payment marks a pending order as failed, so the customer can start a new attempt.
+- Invalid notifications are logged and answered with `400`.
+
+**Design notes**
+
+- The payment gateway sits behind a `PaymentGatewayInterface` and a resolver. Paymob is the supported gateway.
+- Online payment is switched on with `PAYMOB_ENABLED=true`; checkout only accepts gateways that are enabled in `config/orders.php`.
+- Payment amounts are compared as integers in minor units, never as floats.
+
+### 5. Multi-vendor functionality
 
 - Vendor registration/application from an existing customer account.
 - Vendor store profile and store information management.
@@ -97,7 +128,7 @@ Order and payment states are represented explicitly in the `Order` model, includ
 
 **Approval flow:** a vendor can access and update their store profile while the store is awaiting approval. Vendor dashboard, product, and order operations require an approved and active vendor store.
 
-### 5. Product variants
+### 6. Product variants
 
 The catalog supports both simple products and products with variants.
 
@@ -107,7 +138,7 @@ The catalog supports both simple products and products with variants.
 - Store individual variant combinations, prices, discount prices, and quantities.
 - Use the product's `has_variants` flag to distinguish simple products from variant-based products.
 
-### 6. Administration dashboard
+### 7. Administration dashboard
 
 The admin area is served under the `/admin` prefix and includes management screens for:
 
@@ -130,7 +161,7 @@ The admin area is served under the `/admin` prefix and includes management scree
 
 Access to protected admin actions is controlled through role/permission middleware where configured.
 
-### 7. Coupons and blogger commissions
+### 8. Coupons and blogger commissions
 
 - Create and manage coupon codes.
 - Support percentage and fixed-value discounts.
@@ -142,7 +173,7 @@ Access to protected admin actions is controlled through role/permission middlewa
 
 Coupon validation and calculations are centralized in `CouponService` and are intended to run inside the order database transaction.
 
-### 8. Returns
+### 9. Returns
 
 - Customers can list their return requests.
 - Retrieve return details by return number.
@@ -150,28 +181,27 @@ Coupon validation and calculations are centralized in `CouponService` and are in
 - Submit a return request for an order.
 - Administrators can review and manage return requests.
 
-### 9. Notifications and push notifications
+### 10. Notifications and push notifications
 
 - Store in-app notifications in the database.
-- Customer notification listing and read-related UI/API functionality.
+- Admin notification inbox in the dashboard.
 - Admin notification broadcasts.
 - Target an individual user, customers, vendors, or all customers and vendors.
 - Arabic and English notification title/body content.
-- Optional push delivery through Firebase Cloud Messaging (FCM).
-- Register and manage device tokens.
+- Optional push delivery through Firebase Cloud Messaging (FCM), switched on with `FCM_ENABLED=true`.
 - Queue broadcast delivery instead of sending to a large audience during the web request.
 - Process recipients in batches and remove invalid/expired device tokens reported by Firebase.
 
-Push delivery requires Firebase credentials and queue workers to be configured.
+Push delivery requires Firebase credentials, `FCM_ENABLED=true`, and a running queue worker.
 
-### 10. Locations and currencies
+### 11. Locations and currencies
 
 - Country → city → area hierarchy.
 - Area-level shipping information.
 - Customer and store location data.
 - Currency management and a public currencies endpoint.
 
-### 11. Content and contact
+### 12. Content and contact
 
 - Manage informational pages such as About, Privacy Policy, and Return Policy.
 - Retrieve pages by slug through the API.
@@ -195,9 +225,12 @@ The repository confirms the following technologies and packages by usage in the 
 | Eloquent ORM | Database models and relationships |
 | Laravel Queues / Jobs | Background notification delivery |
 | Firebase Cloud Messaging | Mobile/web push notification delivery |
+| Paymob | Online payments: payment intentions, hosted checkout, signed webhooks |
+| Laravel HTTP client | Server-to-server calls to the payment gateway |
+| Maatwebsite Excel | Orders export from the admin dashboard |
 | Pest / PHPUnit test structure | Automated feature and unit tests |
 
-The exact framework and package versions should be taken from the project's `composer.json` and lock file.
+The exact framework and package versions are defined in `composer.json` and the lock file.
 
 ---
 
@@ -308,6 +341,10 @@ Business logic is grouped into dedicated services, including:
 | `NotificationService` | In-app notifications and broadcasts |
 | `PushService` | Firebase push delivery |
 | `ImageUploader` | Image upload handling |
+| `PaymentService` | Payment attempts, idempotency, and webhook processing |
+| `PaymobGateway` | Paymob intention creation, item building, and webhook signature verification |
+| `PaymentGatewayResolver` | Selects the gateway driver by name (`PaymentGatewayInterface`) |
+| `PaymentAmountConverter` | Converts between decimal amounts and minor units per currency |
 
 ### Middleware
 
@@ -331,7 +368,7 @@ app/
 ├── Http/
 │   ├── Controllers/
 │   │   ├── Admin/          # Admin dashboard controllers
-│   │   ├── Api/             # REST API controllers
+│   │   ├── Api/             # REST API controllers (including payment controllers)
 │   │   │   └── Vendor/      # Vendor API controllers
 │   │   └── Web/             # Storefront controllers
 │   ├── Middleware/          # Authentication, locale, vendor checks
@@ -340,6 +377,7 @@ app/
 ├── Models/                  # Eloquent models
 ├── Notifications/           # Laravel notification classes
 └── Services/                # Business logic
+    └── Payment/             # Payment service, gateway contract and drivers, amount converter
 
 database/
 ├── factories/
@@ -354,8 +392,7 @@ resources/
 routes/
 ├── admin.php                # Admin dashboard routes
 ├── api.php                  # REST API routes
-├── web.php                  # Main web routes
-└── website.php              # Storefront routes (if included by web.php)
+└── web.php                  # Storefront routes
 
 public/
 ├── assets/web/              # Storefront CSS, JavaScript, and images
@@ -376,7 +413,7 @@ All API routes are defined in `routes/api.php`.
 
 ### Response format
 
-The API route documentation specifies a shared response structure:
+Most API endpoints answer with a shared response structure:
 
 ```json
 {
@@ -387,7 +424,7 @@ The API route documentation specifies a shared response structure:
 }
 ```
 
-The actual `data` value depends on the endpoint. Validation and failure responses should be handled according to the API response implementation.
+The actual `data` value depends on the endpoint.
 
 ### Language selection
 
@@ -403,6 +440,8 @@ or:
 Accept-Language: ar
 ```
 
+If the header is missing or unsupported, the application's default locale (`APP_LOCALE`) is used.
+
 ### Public endpoints
 
 | Method | Endpoint | Description |
@@ -415,9 +454,9 @@ Accept-Language: ar
 | GET | `/api/currencies` | List currencies |
 | GET | `/api/categories` | List categories |
 | GET | `/api/products` | Browse products |
-| GET | `/api/products/{slug}` | Product details |
+| GET | `/api/products/{id}` | Product details |
 | GET | `/api/stores` | Browse stores |
-| GET | `/api/stores/{slug}` | Store details |
+| GET | `/api/stores/{id}` | Store details |
 | GET | `/api/pages` | List content pages |
 | GET | `/api/pages/{slug}` | Page details |
 | POST | `/api/contact` | Submit a contact message |
@@ -439,10 +478,48 @@ These endpoints require a valid Sanctum bearer token and an active user account.
 | POST | `/api/orders` | Create an order |
 | GET | `/api/orders/{orderNumber}` | Get order details |
 | POST | `/api/orders/{orderNumber}/cancel` | Cancel an eligible order |
+| POST | `/api/orders/{orderNumber}/payment` | Create (or resume) a Paymob payment session for an online-payment order |
 | GET | `/api/orders/{orderNumber}/returnable-items` | Get returnable order items |
 | POST | `/api/orders/{orderNumber}/returns` | Submit a return request |
 | GET | `/api/returns` | List customer returns |
 | GET | `/api/returns/{returnNumber}` | Get return details |
+
+### Payment endpoints
+
+**Create a payment session:** `POST /api/orders/{orderNumber}/payment` (Sanctum token required)
+
+```http
+POST /api/orders/ORD-1001/payment
+Authorization: Bearer YOUR_ACCESS_TOKEN
+Accept: application/json
+Content-Type: application/json
+
+{ "idempotency_key": "7b0c4a3e-5d2f-4c1a-9a63-2f6f4e8b1c9d" }
+```
+
+```json
+{
+  "message": "Payment session created.",
+  "data": {
+    "attempt_id": 15,
+    "gateway": "paymob",
+    "status": "pending",
+    "checkout_url": "https://.../unifiedcheckout/?publicKey=...&clientSecret=...",
+    "amount": "250.00",
+    "currency": "EGP"
+  }
+}
+```
+
+Redirect the customer to `checkout_url`. The order number in the example is illustrative. `422` is returned for an invalid key, an order that does not use online payment, a cancelled order, or an order that is already paid.
+
+**Webhook (server-to-server):** `POST /api/payments/paymob/webhook`
+
+Called by Paymob, not by clients. It has no bearer token; it is authenticated by the `hmac` query parameter, which is verified against the transaction data. `200` means the notification was processed; `400` means it was rejected (for example, an invalid signature, or an amount or currency that does not match the payment attempt).
+
+### Rate limiting
+
+Sensitive endpoints are throttled per client: login (5 per minute), registration (10), contact form (5), password change (5), vendor application (5), checkout preview (60), order creation (10), and return requests (10).
 
 ### Vendor endpoints
 
@@ -486,12 +563,15 @@ The main Eloquent models indicate the following data domains:
 | Catalog | `Category`, `Product` |
 | Product options | `VariantType`, `VariantValue`, `ProductVariant` |
 | Orders | `Order`, `OrderItem` |
+| Payments | `PaymentAttempt` |
 | Returns | `OrderReturn`, `OrderReturnItem` |
 | Promotions | `Coupon`, `Blogger` |
 | Locations | `Country`, `City`, `Area` |
 | Currency | `Currency` |
 | Notifications | `NotificationBroadcast`, `DeviceToken` |
 | Content and support | `Page`, `ContactMessage` |
+
+A `PaymentAttempt` belongs to an order and stores the gateway, a unique idempotency key, amount, currency, status, the gateway's intention and order ids, the confirmed transaction id, the verification time, and the (partly encrypted) gateway response data.
 
 Database changes are versioned in `database/migrations`.
 
@@ -507,7 +587,18 @@ Database changes are versioned in `database/migrations`.
 4. The API validates the request and returns the calculated preview.
 5. The customer submits the order.
 6. The backend processes the order and its items.
-7. The customer can retrieve the order, follow its status, or request cancellation/return when eligible.
+7. For an online-payment order, the customer pays (see the payment flow below).
+8. The customer can retrieve the order, follow its status, or request cancellation/return when eligible.
+
+### Online payment flow
+
+1. The customer places an order with the online payment method and the `paymob` gateway.
+2. The client calls `POST /api/orders/{orderNumber}/payment` with a fresh UUID as `idempotency_key`.
+3. The backend validates the order, creates a pending `PaymentAttempt`, and asks Paymob for a payment intention.
+4. The API returns the `checkout_url`, and the customer pays on Paymob's hosted page.
+5. Paymob redirects the customer back to the configured redirection URL. This redirect is only for the user interface.
+6. Paymob sends the result to the webhook. The backend verifies the signature, checks the amount and currency against the attempt, and updates the attempt.
+7. On success the order becomes paid; on failure a pending order is marked failed and the customer can try again with a new attempt.
 
 ### Vendor onboarding flow
 
@@ -541,8 +632,6 @@ The application supports Arabic and English in the website and API.
 
 ## Installation
 
-> The uploaded source snapshot used to prepare this documentation did not include the root dependency manifests (`composer.json` / `composer.lock`). Use the versions and required extensions from the actual project repository when installing dependencies.
-
 ### Requirements
 
 - PHP version compatible with the Laravel version used by the project.
@@ -551,14 +640,15 @@ The application supports Arabic and English in the website and API.
 - A web server or local PHP development environment.
 - Node.js and npm if frontend assets need to be built.
 - Firebase project credentials if push notifications are enabled.
+- A Paymob account (test credentials are enough for development) if online payments are enabled.
 
 ### Setup
 
 1. Clone the repository:
 
    ```bash
-   git clone YOUR_REPOSITORY_URL
-   cd YOUR_PROJECT_DIRECTORY
+   git clone https://github.com/mennaglal/commercehub.git
+   cd commercehub
    ```
 
 2. Install PHP dependencies:
@@ -620,7 +710,27 @@ Queued notification delivery requires a working queue connection and a running w
 php artisan queue:work
 ```
 
-Configure the Firebase credentials required by the Firebase Laravel package before enabling push delivery. Do not commit service-account JSON files, private keys, or production credentials to Git.
+The queue connection defaults to `database` (`QUEUE_CONNECTION`). Push delivery is off by default: configure the Firebase credentials required by the Firebase Laravel package, then set `FCM_ENABLED=true`. Do not commit service-account JSON files, private keys, or production credentials to Git.
+
+### Paymob setup
+
+The payment gateway reads its settings from `config/services.php` (`services.paymob`) and `config/orders.php`. Fill them from your Paymob dashboard in `.env`:
+
+| Variable | Purpose |
+|---|---|
+| `PAYMOB_ENABLED` | Set to `true` to offer Paymob at checkout |
+| `PAYMOB_BASE_URL` | Paymob API base URL (default `https://accept.paymob.com`) |
+| `PAYMOB_SECRET_KEY` | Server key used to create payment intentions |
+| `PAYMOB_PUBLIC_KEY` | Public key used to build the checkout URL |
+| `PAYMOB_INTEGRATION_ID` | The payment method (integration) to offer |
+| `PAYMOB_HMAC_SECRET` | Secret used to verify webhook signatures |
+| `PAYMOB_NOTIFICATION_URL` | The webhook URL, `https://your-domain/api/payments/paymob/webhook` |
+| `PAYMOB_REDIRECTION_URL` | The page the customer returns to after paying |
+| `PAYMOB_EXPIRATION` | Payment session lifetime in seconds (default `3600`) |
+
+Each payment uses the currency and decimal places stored on the order.
+
+Paymob must be able to reach the webhook URL from the internet, so use a public HTTPS URL (or a tunnel such as ngrok when developing locally). Never commit the secret key or the HMAC secret.
 
 ---
 
@@ -679,10 +789,6 @@ php artisan test
 - Preserve order snapshots for historical prices, discounts, shipping, and commission calculations.
 - Run notification and push delivery through queues rather than sending to large audiences in the HTTP request.
 - Keep API responses and localized messages consistent.
-- Never commit `.env`, API tokens, Firebase credentials, or other secrets.
-
----
-
-## Project status
-
-This README documents the modules and routes found in the current source snapshot. For exact dependency versions, environment variables, payment-provider configuration, and deployment-specific settings, refer to the corresponding configuration and deployment files in the complete repository.
+- The Paymob webhook is the only source of truth for payment status. Never mark an order as paid because of a browser redirect.
+- Verify the webhook signature, amount and currency before changing any payment or order state.
+- Never commit `.env`, API tokens, Firebase credentials, Paymob keys, or other secrets.

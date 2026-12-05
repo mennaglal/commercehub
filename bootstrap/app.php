@@ -1,5 +1,7 @@
 <?php
 
+use App\Http\Middleware\ApiLocale;
+use App\Http\Middleware\ForceJson;
 use App\Http\Middleware\SetLocale;
 use Illuminate\Foundation\Application;
 use Illuminate\Foundation\Configuration\Exceptions;
@@ -38,6 +40,12 @@ return Application::configure(basePath: dirname(__DIR__))
         ]);
         $middleware->web(append: [
             SetLocale::class,
+        ]);
+
+        // Every /api request: always answer with JSON, and take the language from Accept-Language (ar | en).
+        $middleware->api(prepend: [
+            ForceJson::class,
+            ApiLocale::class,
         ]);
 
         $middleware->redirectGuestsTo(function ($request) {
